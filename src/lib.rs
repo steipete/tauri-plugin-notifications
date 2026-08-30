@@ -58,6 +58,8 @@ mod listeners;
 mod models;
 
 pub use error::{Error, Result};
+#[cfg(desktop)]
+pub use listeners::NotificationClickListener;
 
 #[cfg(all(desktop, any(feature = "notify-rust", target_os = "linux")))]
 pub use desktop::Notifications;

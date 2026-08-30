@@ -180,6 +180,14 @@ pub struct Notifications<R: Runtime> {
 }
 
 impl<R: Runtime> Notifications<R> {
+    /// Registers a default notification click callback until the returned guard is dropped.
+    pub fn on_notification_clicked(
+        &self,
+        callback: impl Fn(serde_json::Value) + Send + Sync + 'static,
+    ) -> crate::Result<crate::NotificationClickListener> {
+        crate::listeners::register_native(self.app.clone(), callback)
+    }
+
     pub fn builder(&self) -> crate::NotificationsBuilder<R> {
         crate::NotificationsBuilder::new(self.app.clone(), self.plugin.clone())
     }
@@ -305,9 +313,12 @@ impl<R: Runtime> Notifications<R> {
         self.plugin.cancelAll().parse_void()
     }
 
-    /// Set click listener active state.
-    /// Used internally to track if JS listener is registered.
+    /// Updates legacy JS demand without disabling other registered listeners.
     pub fn set_click_listener_active(&self, active: bool) -> crate::Result<()> {
+        crate::listeners::set_click_listener_active(self.app.clone(), active)
+    }
+
+    pub(crate) fn apply_click_listener_active(&self, active: bool) -> crate::Result<()> {
         validation::require_bundle()?;
 
         let mut args = HashMap::new();

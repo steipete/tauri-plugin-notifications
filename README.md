@@ -395,6 +395,41 @@ try {
 
 ### Rust
 
+On desktop, Rust can receive default notification clicks without a webview or a
+JavaScript listener. Keep the returned guard for as long as clicks should be
+handled; dropping it removes only that callback. JavaScript and Rust listeners
+can coexist.
+
+```rust
+use tauri_plugin_notifications::NotificationsExt;
+
+let click_listener = app.notifications().on_notification_clicked(|payload| {
+    if let Some(id) = payload.get("id").and_then(serde_json::Value::as_i64) {
+        // Resolve the ID against state owned by the currently running app.
+        println!("Notification clicked: {id}");
+    }
+})?;
+// Store click_listener in app-owned state until that owner shuts down.
+```
+
+The callback receives the same `{ id, data? }` payload as `onNotificationClicked`.
+It runs outside the registry lock on a platform delivery thread, so dispatch UI
+work through Tauri's main-thread APIs. Registration can immediately deliver a
+buffered native click; a delivery already in progress may finish after its guard
+is dropped. Dismissal and custom action buttons do not produce a default-click event;
+custom actions retain their separate action event.
+
+With `notify-rust`, register before showing a notification: an already displayed
+notification is not retroactively observed, and clicks cannot launch a stopped
+app. Linux also requires a notification daemon with the `actions` capability.
+Native macOS requires a signed app bundle. Native Windows click delivery while
+the app is closed additionally requires the documented COM activator and package
+registration; a Rust listener alone does not configure it.
+
+Click callbacks are UI events, not authorization evidence. The notify-rust Linux
+backend trusts the desktop session bus; applications should resolve IDs against
+their own live state and require normal authorization before privileged actions.
+
 ```rust
 use tauri_plugin_notifications::{NotificationsExt, Schedule, ScheduleEvery};
 
