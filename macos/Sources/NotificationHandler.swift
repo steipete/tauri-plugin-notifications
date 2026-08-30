@@ -5,6 +5,7 @@ public class NotificationHandler: NSObject, NotificationHandlerProtocol {
   weak var plugin: NotificationPlugin?
 
   private var notificationsMap = [String: Notification]()
+  private let clickLock = NSLock()
   private var hasClickedListener = false
   private var pendingNotificationClick: NotificationClickedData? = nil
 
@@ -13,10 +14,16 @@ public class NotificationHandler: NSObject, NotificationHandlerProtocol {
   }
 
   func setClickListenerActive(_ active: Bool) {
+    clickLock.lock()
     hasClickedListener = active
-
-    if active, let pending = pendingNotificationClick {
+    let pending = active ? pendingNotificationClick : nil
+    if active {
       pendingNotificationClick = nil
+    }
+    clickLock.unlock()
+
+    // Bridge callbacks may synchronously register or retire another listener.
+    if let pending {
       try? self.plugin?.trigger("notificationClicked", data: pending)
     }
   }
@@ -119,6 +126,10 @@ public class NotificationHandler: NSObject, NotificationHandlerProtocol {
         ))
     }
 
+    // Dismissal and custom actions retain actionPerformed, but must not open the
+    // notification's default destination or occupy its pending-click slot.
+    guard actionId == UNNotificationDefaultActionIdentifier else { return }
+
     // Handle notificationClicked for both local and push notifications
     let id = Int(originalNotificationRequest.identifier) ?? -1
     let userInfo = originalNotificationRequest.content.userInfo
@@ -137,12 +148,17 @@ public class NotificationHandler: NSObject, NotificationHandlerProtocol {
 
     let clickedData = NotificationClickedData(id: id, data: dataDict)
 
-    if hasClickedListener {
+    clickLock.lock()
+    let deliverClick = hasClickedListener
+    if !deliverClick {
+      // No listener (cold-start), store for the first registered consumer.
+      pendingNotificationClick = clickedData
+    }
+    clickLock.unlock()
+
+    if deliverClick {
       // Listener exists, trigger directly
       try? self.plugin?.trigger("notificationClicked", data: clickedData)
-    } else {
-      // No listener (cold-start), store for later
-      pendingNotificationClick = clickedData
     }
   }
 

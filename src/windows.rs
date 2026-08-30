@@ -280,14 +280,23 @@ impl INotificationActivationCallback_Impl for ToastActivator_Impl {
         let _ = crate::listeners::trigger("actionPerformed", decoded.action.to_string());
 
         if let Some(click_payload) = decoded.click {
-            // Deliver live OR buffer — never both. Buffering when a listener is
-            // already subscribed causes duplicate events on the next re-subscribe
-            // (hot reload, route change).
-            if crate::listeners::has_listeners("notificationClicked") {
-                let _ = crate::listeners::trigger("notificationClicked", click_payload.to_string());
-            } else if let Some(plugin) = self.plugin.upgrade() {
-                if let Ok(mut buf) = plugin.pending_clicks.write() {
-                    buf.push(click_payload);
+            if let Some(plugin) = self.plugin.upgrade() {
+                let live_payload = {
+                    let Ok(mut pending) = plugin.pending_clicks.write() else {
+                        log::error!("pending_clicks lock poisoned during activation");
+                        return Ok(());
+                    };
+                    // Serialize the live-or-buffer decision with registration's
+                    // drain, so a late enqueue cannot miss the first subscriber.
+                    if crate::listeners::has_listeners("notificationClicked") {
+                        Some(click_payload)
+                    } else {
+                        pending.push(click_payload);
+                        None
+                    }
+                };
+                if let Some(payload) = live_payload {
+                    let _ = crate::listeners::trigger("notificationClicked", payload.to_string());
                 }
             }
         }
@@ -806,6 +815,14 @@ pub struct Notifications<R: Runtime> {
 }
 
 impl<R: Runtime> Notifications<R> {
+    /// Registers a default notification click callback until the returned guard is dropped.
+    pub fn on_notification_clicked(
+        &self,
+        callback: impl Fn(serde_json::Value) + Send + Sync + 'static,
+    ) -> crate::Result<crate::NotificationClickListener> {
+        crate::listeners::register_native(self.app.clone(), callback)
+    }
+
     pub fn builder(&self) -> crate::NotificationsBuilder<R> {
         crate::NotificationsBuilder::new(self.app.clone(), self.plugin.clone())
     }
@@ -1014,6 +1031,10 @@ impl<R: Runtime> Notifications<R> {
     }
 
     pub fn set_click_listener_active(&self, active: bool) -> crate::Result<()> {
+        crate::listeners::set_click_listener_active(self.app.clone(), active)
+    }
+
+    pub(crate) fn apply_click_listener_active(&self, active: bool) -> crate::Result<()> {
         self.plugin.set_click_listener(active)
     }
 

@@ -20,7 +20,10 @@ use crate::NotificationsBuilder;
 #[cfg(target_os = "linux")]
 struct ActiveEntry {
     caller_id: i32,
-    handle: notify_rust::NotificationHandle,
+    /// Shared with the action waiter spawned by [`NotificationsBuilder::show`]
+    /// when a click listener is subscribed, so both can hold the handle for as
+    /// long as the notification is live.
+    handle: std::sync::Arc<notify_rust::NotificationHandle>,
     title: Option<String>,
     body: Option<String>,
 }
@@ -39,6 +42,7 @@ pub fn init<R: Runtime, C: DeserializeOwned>(
         active_counter: std::sync::atomic::AtomicU64::new(0),
         #[cfg(all(target_os = "linux", feature = "push-notifications"))]
         unifiedpush: tokio::sync::OnceCell::new(),
+        click_listener_active: std::sync::atomic::AtomicBool::new(false),
     })
 }
 
@@ -60,6 +64,9 @@ pub struct Notifications<R: Runtime> {
     active_counter: std::sync::atomic::AtomicU64,
     #[cfg(all(target_os = "linux", feature = "push-notifications"))]
     unifiedpush: tokio::sync::OnceCell<std::sync::Arc<crate::unifiedpush::UnifiedPushState>>,
+    /// Aggregate JS/Rust demand determines whether notifications shown now need
+    /// an activation action and a response waiter.
+    click_listener_active: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(target_os = "linux")]
@@ -72,8 +79,8 @@ fn active_lock_err(e: impl std::fmt::Display) -> crate::Error {
 #[cfg(target_os = "linux")]
 impl<R: Runtime> Notifications<R> {
     /// Finds every tracked notification whose caller id is in `caller_ids`,
-    /// removes them from the active map, and dispatches `handle.close()` on
-    /// the blocking pool so the command call returns quickly.
+    /// removes them from the active map, and spawns `handle.close_async()` so
+    /// the command call returns quickly.
     fn close_by_caller_ids(&self, caller_ids: &[i32]) -> crate::Result<()> {
         let mut to_close: Vec<ActiveEntry> = Vec::new();
         {
@@ -97,7 +104,9 @@ impl<R: Runtime> Notifications<R> {
             *active = kept;
         }
         for entry in to_close {
-            tauri::async_runtime::spawn_blocking(move || entry.handle.close());
+            // `close_async` borrows, so it works through the `Arc` that the
+            // action waiter may also be holding; the consuming `close()` can't.
+            tauri::async_runtime::spawn(async move { entry.handle.close_async().await });
         }
         Ok(())
     }
@@ -150,7 +159,10 @@ impl<R: Runtime> Notifications<R> {
                         let entry_id = state.active_counter.fetch_add(1, Ordering::Relaxed);
                         let entry = ActiveEntry {
                             caller_id: 0,
-                            handle,
+                            // No click waiter for push toasts (they carry no
+                            // caller id or extras), but the field is shared with
+                            // the local path, which does spawn one.
+                            handle: std::sync::Arc::new(handle),
                             title,
                             body,
                         };
@@ -182,15 +194,40 @@ impl<R: Runtime> crate::NotificationsBuilder<R> {
             .or_else(|| self.app.config().product_name.clone());
         let body = self.data.body;
         let icon = self.data.icon;
+        // Captured for the click payload: the response from `notify-rust`
+        // carries no notification identity, so the waiter has to close over the
+        // id and extras of the notification it was spawned for.
+        let extra = self.data.extra;
         let identifier = self.app.config().identifier.clone();
         let app = self.app.clone();
 
-        let notification = imp::build_notification(
+        // Read before building: on macOS and Linux, whether a listener is
+        // subscribed changes how the notification itself has to be constructed.
+        let click_listener_active = {
+            use tauri::Manager;
+            app.state::<Notifications<R>>()
+                .click_listener_active
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+
+        #[cfg_attr(
+            target_os = "windows",
+            expect(unused_mut, reason = "no action is declared on Windows")
+        )]
+        let mut notification = imp::build_notification(
             title.as_deref(),
             body.as_deref(),
             icon.as_deref(),
             &identifier,
         )?;
+
+        // Linux daemons report activation only for a declared "default" action;
+        // mac-notification-sys also requires an action to wait for a response.
+        // Windows already reports body taps without adding a visible button.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if click_listener_active {
+            notification.action("default", "Open");
+        }
 
         // `notify_rust::Notification::show()` is sync and runs an internal
         // blocking D-Bus call (via zbus's `block_on`). Calling it inside
@@ -211,6 +248,19 @@ impl<R: Runtime> crate::NotificationsBuilder<R> {
             Ok(handle) => {
                 use std::sync::atomic::Ordering;
                 use tauri::Manager;
+                // The action waiter and cancellation owner share the handle;
+                // the async wait/close APIs borrow instead of consuming it.
+                let handle = std::sync::Arc::new(handle);
+                if click_listener_active {
+                    let waiter = std::sync::Arc::clone(&handle);
+                    tauri::async_runtime::spawn(async move {
+                        waiter
+                            .wait_for_action_async(|response| {
+                                imp::emit_click(caller_id, &extra, response);
+                            })
+                            .await;
+                    });
+                }
                 let state = app.state::<Notifications<R>>();
                 let entry_id = state.active_counter.fetch_add(1, Ordering::Relaxed);
                 let entry = ActiveEntry {
@@ -232,12 +282,26 @@ impl<R: Runtime> crate::NotificationsBuilder<R> {
                     }
                 }
             }
-            // macOS / Windows: drop the `NotificationHandle`. Neither
-            // platform's daemon dismisses popups on sender disconnect, so
-            // there's nothing to keep alive.
+            // macOS posts on wait or Drop; Windows has already posted and waits
+            // on its activation channel. Both waits must leave the async pool.
+            // wait_for_response preserves body taps that wait_for_action loses.
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            Ok(_) => {
-                let _ = (caller_id, title, body, app);
+            Ok(handle) => {
+                let _ = (title, body, app);
+                if click_listener_active {
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let responded = handle.wait_for_response(
+                            |response: &notify_rust::NotificationResponse| {
+                                imp::emit_click(caller_id, &extra, response);
+                            },
+                        );
+                        if let Err(e) = responded {
+                            log::warn!("Failed to await notification response: {e}");
+                        }
+                    });
+                } else {
+                    drop(handle);
+                }
             }
             // Propagate the underlying `notify-rust` failure (missing
             // notification daemon, D-Bus permission denied, etc.) instead of
@@ -257,6 +321,14 @@ impl<R: Runtime> crate::NotificationsBuilder<R> {
 // `async` mirrors the mobile/macOS plugin API so callers can `.await` uniformly.
 #[allow(clippy::unused_async)]
 impl<R: Runtime> Notifications<R> {
+    /// Registers a default notification click callback until the returned guard is dropped.
+    pub fn on_notification_clicked(
+        &self,
+        callback: impl Fn(serde_json::Value) + Send + Sync + 'static,
+    ) -> crate::Result<crate::NotificationClickListener> {
+        crate::listeners::register_native(self.app.clone(), callback)
+    }
+
     pub fn builder(&self) -> NotificationsBuilder<R> {
         NotificationsBuilder::new(self.app.clone())
     }
@@ -375,10 +447,21 @@ impl<R: Runtime> Notifications<R> {
         }
     }
 
-    pub fn set_click_listener_active(&self, _active: bool) -> crate::Result<()> {
-        Err(crate::Error::Io(std::io::Error::other(
-            "Click listeners are not supported with notify-rust",
-        )))
+    /// Records whether a `notificationClicked` listener is subscribed.
+    ///
+    /// Notifications shown while this is `true` are observed for the user's
+    /// response and emit `notificationClicked` on activation (see
+    /// [`NotificationsBuilder::show`]). Notifications already on screen when it
+    /// flips are not retroactively observed, and there is no cold-start buffer —
+    /// unlike the native Windows backend, this one can't be launched by a click.
+    pub fn set_click_listener_active(&self, active: bool) -> crate::Result<()> {
+        crate::listeners::set_click_listener_active(self.app.clone(), active)
+    }
+
+    pub(crate) fn apply_click_listener_active(&self, active: bool) -> crate::Result<()> {
+        self.click_listener_active
+            .store(active, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     /// Linux: closes every tracked notification whose caller-supplied id
@@ -434,9 +517,7 @@ impl<R: Runtime> Notifications<R> {
                 active.drain().map(|(_, v)| v).collect()
             };
             for entry in drained {
-                // `handle.close()` runs a blocking platform call; push it
-                // off the current thread so the command returns quickly.
-                tauri::async_runtime::spawn_blocking(move || entry.handle.close());
+                tauri::async_runtime::spawn(async move { entry.handle.close_async().await });
             }
             Ok(())
         }
@@ -476,6 +557,37 @@ impl<R: Runtime> Notifications<R> {
 mod imp {
     //! Helpers for assembling the cross-platform `notify_rust::Notification`
     //! before handing it off to a blocking thread for delivery.
+
+    /// Dispatches a `notificationClicked` event for a body tap, matching the
+    /// payload the native backends emit (`{ id, data }`, see `windows.rs`).
+    ///
+    /// A body tap arrives as
+    /// [`NotificationResponse::Default`](notify_rust::NotificationResponse::Default).
+    /// On macOS and Linux, arming the wait requires declaring a `"default"`
+    /// action (see `NotificationsBuilder::show`), so tapping that button instead
+    /// arrives as `Action("default")` — both mean "the user activated this
+    /// notification". `Closed` is ignored, so dismissal and expiry fire nothing.
+    pub fn emit_click(
+        id: i32,
+        extra: &std::collections::HashMap<String, serde_json::Value>,
+        response: &notify_rust::NotificationResponse,
+    ) {
+        use notify_rust::NotificationResponse;
+
+        let activated = match response {
+            NotificationResponse::Default => true,
+            NotificationResponse::Action(key) => key == "default",
+            _ => false,
+        };
+        if !activated {
+            log::debug!("notification {id} closed without activation: {response:?}");
+            return;
+        }
+        let payload = serde_json::json!({ "id": id, "data": extra });
+        if let Err(e) = crate::listeners::trigger("notificationClicked", payload.to_string()) {
+            log::warn!("Failed to dispatch notificationClicked: {e}");
+        }
+    }
 
     #[cfg(windows)]
     use std::path::MAIN_SEPARATOR as SEP;
